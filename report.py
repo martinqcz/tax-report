@@ -357,7 +357,7 @@ def generate_options_report(records: list[OptionRecord], person_name: str, outpu
 
             print(f"  {rec.symbol:<28} {rec.open_date.isoformat():<12} {'OPEN':>12} "
                   f"{rec.currency:>4} {rec.paid_orig:>10.2f} {rec.recv_orig:>10.2f} "
-                  f"{rec.comm:>8.2f} {pl:>10.2f} {rate:>9.4f} {pl_czk:>12.2f}")
+                  f"{rec.commission:>8.2f} {pl:>10.2f} {rate:>9.4f} {pl_czk:>12.2f}")
 
     print(f"\n  SUMMARY")
     print(f"  {'-'*70}")
