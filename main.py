@@ -7,7 +7,7 @@ import os
 import re
 import sys
 
-from parsers.ib_parser import parse_ib_csv
+from parsers.ib_parser import IBStatement, parse_ib_csv
 from parsers.fio_parser import parse_fio_csv
 from parsers.manual_parser import parse_manual_csv
 from position_tracker import PositionTracker
@@ -149,19 +149,13 @@ def discover_ib_files(person_dir: str) -> dict[str, list[tuple[int, list[str]]]]
     pattern = os.path.join(person_dir, "U*_*.csv")
     for filepath in glob.glob(pattern):
         basename = os.path.basename(filepath)
-        # Annual format: U1234567_2025_2025.csv
-        match = re.match(r"(U\d+)_(\d{4})_(\d{4})\.csv", basename)
+        # Include a range in every year it covers, even when there is
+        # no separate annual statement for the following year.
+        match = re.fullmatch(r"(U\d+)_(\d{4})(?:\d{4})?_(\d{4})(?:\d{4})?\.csv", basename)
         if match:
-            account_id = match.group(1)
-            year = int(match.group(2))
-            by_account_year.setdefault((account_id, year), []).append(filepath)
-            continue
-        # Custom date range: U1234567_20251201_20251231.csv
-        match = re.match(r"(U\d+)_(\d{4})\d{4}_\d{8}\.csv", basename)
-        if match:
-            account_id = match.group(1)
-            year = int(match.group(2))
-            by_account_year.setdefault((account_id, year), []).append(filepath)
+            account_id, start, end = match.groups()
+            for year in range(int(start), int(end) + 1):
+                by_account_year.setdefault((account_id, year), []).append(filepath)
             continue
         # Daily format: U1234567_20250315.csv
         match = re.match(r"(U\d+)_(\d{4})\d{4}\.csv", basename)
@@ -181,12 +175,15 @@ def discover_ib_files(person_dir: str) -> dict[str, list[tuple[int, list[str]]]]
     return accounts
 
 
-def load_ib_statement(filepaths: list[str]) -> "IBStatement":
-    """Load and merge one or more IB CSV files into a single statement."""
+def load_ib_statement(filepaths: list[str], year: int) -> IBStatement:
+    """Merge overlapping statements for one account and keep only this year."""
     stmt = parse_ib_csv(filepaths[0])
     for filepath in filepaths[1:]:
         other = parse_ib_csv(filepath)
         stmt.merge(other)
+    for records in (stmt.trades, stmt.dividends, stmt.withholding_taxes,
+                    stmt.transfers, stmt.corporate_actions):
+        records[:] = [record for record in records if record.date.year == year]
     return stmt
 
 
@@ -238,7 +235,7 @@ def process_person(person_name: str, person_dir: str, year: int):
             if file_year < year:
                 names = ", ".join(os.path.basename(f) for f in filepaths)
                 print(f"  Loading historical: {names}")
-                stmt = load_ib_statement(filepaths)
+                stmt = load_ib_statement(filepaths, file_year)
                 process_ib_statement(tracker, stmt, account_id)
 
     for file_year, filepath in fio_files:
@@ -251,6 +248,7 @@ def process_person(person_name: str, person_dir: str, year: int):
     # Merge all IB events across accounts and process chronologically
     # to ensure transfers arrive before sells in other accounts.
 
+    statement_ends = {}
     target_ib_stmts = []
     all_ib_events = []
     for account_id, year_files in sorted(ib_accounts.items()):
@@ -258,8 +256,10 @@ def process_person(person_name: str, person_dir: str, year: int):
             if file_year == year:
                 names = ", ".join(os.path.basename(f) for f in filepaths)
                 print(f"  Loading {year}: {names}")
-                stmt = load_ib_statement(filepaths)
+                stmt = load_ib_statement(filepaths, file_year)
                 target_ib_stmts.append(stmt)
+                if stmt.period_end:
+                    statement_ends[account_id] = stmt.period_end
 
                 for trade in stmt.trades:
                     all_ib_events.append(("trade", trade.date, trade, account_id))
@@ -337,7 +337,7 @@ def process_person(person_name: str, person_dir: str, year: int):
     generate_dividend_report(dividends, withholding_taxes, person_name, OUTPUT_DIR, year)
 
     option_records = tracker.get_option_records(year)
-    open_options = tracker.get_open_option_positions(year)
+    open_options = tracker.get_open_option_positions(year, statement_ends)
     generate_options_report(option_records, person_name, OUTPUT_DIR, year, open_options)
 
 

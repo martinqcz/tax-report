@@ -335,13 +335,17 @@ class PositionTracker:
             return date(2000 + int(yr), months[mon], int(day))
         return None
 
-    def get_open_option_positions(self, year: int) -> list[OpenOptionRecord]:
-        """Get option positions opened in the given year that are still open at year end."""
+    def get_open_option_positions(
+        self, year: int, statement_ends: dict[str, date] | None = None
+    ) -> list[OpenOptionRecord]:
+        """Get option positions opened in the given year still open at the statement cutoff."""
         year_end = date(year, 12, 31)
+        statement_ends = statement_ends or {}
         records = []
         for (account, symbol), lots in self.option_lots.items():
             expiry = self._parse_option_expiry(symbol)
-            if expiry and expiry <= year_end:
+            cutoff = min(year_end, statement_ends.get(account, year_end))
+            if expiry and expiry <= cutoff:
                 continue  # already expired, skip artifacts
             for lot in lots:
                 if lot["quantity"] != 0 and lot["date"].year == year:

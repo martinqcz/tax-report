@@ -311,7 +311,7 @@ def generate_options_report(records: list[OptionRecord], person_name: str, outpu
         open_short = [p for p in open_positions if p.quantity < 0]
 
         if open_short:
-            print(f"\n  OPEN SHORT POSITIONS (year end)")
+            print(f"\n  OPEN SHORT POSITIONS (at statement cutoff)")
             print("  " + "-" * (len(header) - 2))
 
         for rec in sorted(open_short, key=lambda r: (r.open_date, r.symbol)):

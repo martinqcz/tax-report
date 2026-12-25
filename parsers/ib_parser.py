@@ -1,10 +1,11 @@
 """Interactive Brokers CSV statement parser."""
 
+from collections import Counter
 import csv
 import io
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 
 @dataclass
@@ -19,6 +20,11 @@ class Trade:
     commission: float
     realized_pl: float
     code: str  # O=Open, C=Close, Ep=Expired, P=Partial
+    execution_time: time | None = None
+
+    def match_key(self):
+        return (self.asset_category, self.currency, self.symbol, self.date,
+                self.execution_time, self.quantity, self.price, self.code)
 
 
 @dataclass
@@ -74,15 +80,22 @@ class IBStatement:
     withholding_taxes: list[WithholdingTax] = field(default_factory=list)
     transfers: list[Transfer] = field(default_factory=list)
     corporate_actions: list[CorporateAction] = field(default_factory=list)
+    period_end: date | None = None
 
     def merge(self, other: "IBStatement") -> None:
         """Merge another statement into this one, skipping duplicate entries."""
-        trade_keys = {(t.symbol, t.date, t.quantity, t.price, t.asset_category, t.code) for t in self.trades}
-        for t in other.trades:
-            key = (t.symbol, t.date, t.quantity, t.price, t.asset_category, t.code)
-            if key not in trade_keys:
-                self.trades.append(t)
-                trade_keys.add(key)
+        if other.period_end and (not self.period_end or other.period_end > self.period_end):
+            self.period_end = other.period_end
+
+        # Match occurrences one for one across statements. Multiple identical
+        # orders in a single statement can be legitimate, even in the same second.
+        unmatched = Counter(t.match_key() for t in self.trades)
+        for trade in other.trades:
+            key = trade.match_key()
+            if unmatched[key]:
+                unmatched[key] -= 1
+            else:
+                self.trades.append(trade)
 
         div_keys = {(d.symbol, d.date, d.amount, d.currency) for d in self.dividends}
         for d in other.dividends:
@@ -215,6 +228,13 @@ def parse_ib_csv(filepath: str) -> IBStatement:
         section = row[0]
         row_type = row[1]
 
+        if row[:3] == ["Statement", "Data", "Period"] and len(row) > 3:
+            end = row[3].split(" - ")[-1].strip()
+            try:
+                stmt.period_end = datetime.strptime(end, "%B %d, %Y").date()
+            except ValueError:
+                pass  # Unknown statement format, use the report's year-end fallback.
+
         # Account info
         if section == "Account Information" and row_type == "Data":
             field_name = row[2]
@@ -256,6 +276,7 @@ def parse_ib_csv(filepath: str) -> IBStatement:
             offset = 1 if trades_has_account_col else 0
             symbol = row[5 + offset]
             date_str = row[6 + offset]
+            clock = date_str.partition(",")[2].strip()
             quantity = _safe_float(row[7 + offset])
             price = _safe_float(row[8 + offset])
             proceeds = _safe_float(row[10 + offset])
@@ -274,6 +295,7 @@ def parse_ib_csv(filepath: str) -> IBStatement:
                 commission=commission,
                 realized_pl=realized_pl,
                 code=code,
+                execution_time=time.fromisoformat(clock) if clock else None,
             ))
 
         # Dividends
