@@ -82,6 +82,12 @@ The filename must follow the pattern `Fio Obchody <year>.csv`.
 
 ## Usage
 
+Activate Python venv
+```bash
+source venv/bin/activate
+```
+
+Run the tax report
 ```bash
 python3 main.py <year>
 ```
