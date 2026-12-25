@@ -237,7 +237,7 @@ def generate_dividend_report(dividends: list[DividendEntry], withholding_taxes: 
 
 def generate_options_report(records: list[OptionRecord], person_name: str, output_dir: str, year: int,
                             open_positions: list[OpenOptionRecord] | None = None):
-    """Generate stock options profit/loss report including open short positions."""
+    """Generate stock options profit/loss report with informational open longs excluded from totals."""
     print(f"\n{'='*80}")
     print(f"  STOCK OPTIONS REPORT - {person_name} ({year})")
     print(f"{'='*80}\n")
@@ -294,6 +294,7 @@ def generate_options_report(records: list[OptionRecord], person_name: str, outpu
             "pl_czk": round(pl_czk, 2),
             "account": rec.account,
             "status": "CLOSED",
+            "open_quantity": "",
         })
 
     header = f"  {'Symbol':<28} {'Open Date':<12} {'Close Date':<12} {'Curr':>4} {'Paid Orig':>10} {'Recv Orig':>10} {'Comm':>8} {'P/L Orig':>10} {'CNB Rate':>9} {'P/L CZK':>12}"
@@ -353,11 +354,40 @@ def generate_options_report(records: list[OptionRecord], person_name: str, outpu
                 "pl_czk": round(pl_czk, 2),
                 "account": rec.account,
                 "status": f"OPEN {label}",
+                "open_quantity": rec.quantity,
             })
 
             print(f"  {rec.symbol:<28} {rec.open_date.isoformat():<12} {'OPEN':>12} "
                   f"{rec.currency:>4} {rec.paid_orig:>10.2f} {rec.recv_orig:>10.2f} "
                   f"{rec.commission:>8.2f} {pl:>10.2f} {rate:>9.4f} {pl_czk:>12.2f}")
+
+        open_long = [p for p in open_positions if p.quantity > 0]
+        if open_long:
+            print("\n  OPEN LONG POSITIONS (at statement cutoff)")
+            print("  Paid includes commission. These positions are excluded from summary totals.")
+            long_header = (f"  {'Symbol':<28} {'Open Date':<12} {'Account':<12} "
+                           f"{'Qty':>6} {'Curr':>4} {'Paid Orig':>12} {'Comm':>8}")
+            print(long_header)
+            print("  " + "-" * (len(long_header) - 2))
+
+        for rec in sorted(open_long, key=lambda r: (r.open_date, r.symbol)):
+            print(f"  {rec.symbol:<28} {rec.open_date.isoformat():<12} {rec.account:<12} "
+                  f"{rec.quantity:>6g} {rec.currency:>4} {rec.paid_orig:>12.2f} {rec.commission:>8.2f}")
+            open_rows.append({
+                "symbol": rec.symbol,
+                "open_date": rec.open_date.isoformat(),
+                "close_date": "",
+                "currency": rec.currency,
+                "paid_orig": round(rec.paid_orig, 2),
+                "recv_orig": round(rec.recv_orig, 2),
+                "comm": round(rec.commission, 2),
+                "pl_orig": "",
+                "cnb_rate": "",
+                "pl_czk": "",
+                "account": rec.account,
+                "status": "OPEN LONG",
+                "open_quantity": rec.quantity,
+            })
 
     print(f"\n  SUMMARY")
     print(f"  {'-'*70}")
