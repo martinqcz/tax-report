@@ -1,2 +1,10 @@
 # Created by venv; see https://docs.python.org/3/library/venv.html
 *
+
+!/webapp/
+!/webapp/*.py
+!/webapp/*.json
+!/webapp/*.html
+!/webapp/*.css
+!/webapp/*.js
+!/test_webapp.py

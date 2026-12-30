@@ -147,3 +147,48 @@ Dividend and withholding tax entries are classified by country:
 - Only processes **stocks** and **equity options**. Does not handle futures, bonds, forex trading profits, or other instrument types.
 - **Spinoffs** (e.g., IBM -> KD, T -> WBD) are detected but not fully tracked for cost basis allocation. Spun-off shares without traceable purchase history are assumed to be long-term holdings.
 - The tool does not generate the actual Czech tax forms - it produces the data summaries needed to fill them in.
+
+## Local web app
+
+Install the CLI dependencies, then run the web app from the repository root.
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 -m webapp
+```
+
+Open [Tax Report on localhost](http://127.0.0.1:8765). The app saves taxpayer
+profiles, original statements, import decisions and manual price marks in
+`~/.tax-report/web.sqlite3`. Use `--db PATH` for a different database or
+`--port PORT` for a different localhost port.
+
+1. Choose a taxpayer profile and upload IB Activity Statement or Fio trade
+   history CSV files. Enter an account for Fio files and IB files that lack one.
+   Upload different Fio accounts in separate batches.
+2. Open **Positions** and expand an instrument to see its lots, account, price
+   date, and P/L. The app uses price marks from IB Open Positions rows. Use
+   **Set price** to fill missing prices or enter an updated mark. Trade-only
+   exports can leave valuation or historical holdings incomplete.
+3. Open **Tax report**, select a year and FX method, then review the closed lots,
+   year-end shorts, short cash flows, asset-class totals, and CSV export.
+   **Sources and review** identifies missing exchange rates and records that need
+   attention. Resolve overlapping statement conflicts under **Statements**.
+
+Daily FX uses the [CNB daily fixing](https://www.cnb.cz/en/faq/Format-of-the-foreign-exchange-market-rates).
+Annual mode uses the Czech Financial Administration's published unified rates
+bundled for 2021–2025. Each cash flow uses its own date or year. An unavailable
+rate leaves the affected CZK figures incomplete. Annual tables and their source
+URLs are in `webapp/annual_rates.json`.
+
+The web report implements the configured FIFO, three-year stock exemption, and
+short cash-flow rules for stocks and options. When a broker export lacks stable
+execution IDs, overlap matching uses the broker account and trade details.
+Unsupported corporate actions and unlinked option exercises or assignments
+appear in the review list. Dividend and withholding reports are available in the
+CLI.
+
+Run the synthetic upload, position and tax workflow tests with:
+
+```bash
+python3 -m unittest -v
+```

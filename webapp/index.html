@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tax Report</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="/" aria-label="Tax Report home"><span class="brand-icon" aria-hidden="true">▥</span> Tax Report</a>
+      <div class="profile-controls">
+        <label for="profile">Taxpayer</label>
+        <select id="profile"></select>
+        <button id="new-profile" class="quiet" type="button">New profile</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="page-head">
+      <div>
+        <h1 id="page-title">Portfolio</h1>
+        <p id="subtitle"></p>
+      </div>
+      <a class="button" href="#statements" id="upload-link">Upload statements</a>
+    </div>
+    <div class="toolbar">
+      <nav aria-label="Report views">
+        <a href="#positions" data-view="positions">Positions</a>
+        <a href="#tax" data-view="tax">Tax report</a>
+        <a href="#statements" data-view="statements">Statements</a>
+      </nav>
+      <label id="year-control" hidden>Tax year <select id="year"></select></label>
+      <label id="fx-control">CZK conversion
+        <select id="mode">
+          <option value="daily">Daily CNB fixing</option>
+          <option value="annual">Annual unified rate (jednotný kurz)</option>
+        </select>
+      </label>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div id="content" aria-busy="true"></div>
+  </main>
+
+  <dialog id="profile-dialog">
+    <form id="profile-form">
+      <h2>New taxpayer profile</h2>
+      <label>Profile name <input name="name" maxlength="80" required></label>
+      <div class="actions"><button type="button" data-close>Cancel</button><button class="primary">Create profile</button></div>
+      <p class="form-error" role="alert"></p>
+    </form>
+  </dialog>
+  <dialog id="mark-dialog">
+    <form id="mark-form">
+      <h2>Set price mark</h2>
+      <p id="mark-instrument"></p>
+      <label>Price per unit <input name="price" type="number" step="any" min="0" required></label>
+      <label>Price date <input name="day" type="date" required></label>
+      <div class="actions"><button type="button" data-close>Cancel</button><button class="primary">Save price</button></div>
+      <p class="form-error" role="alert"></p>
+    </form>
+  </dialog>
+</body>
+</html>
