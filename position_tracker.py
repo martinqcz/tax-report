@@ -75,6 +75,17 @@ class PositionTracker:
         # Track option positions: {(account, symbol): [{"date": date, "quantity": int, "price": float, "commission": float}]}
         self.option_lots: dict[tuple[str, str], list[dict]] = defaultdict(list)
 
+    @staticmethod
+    def consume_fifo(lots, quantity, epsilon):
+        """Allocate a quantity across lots in order, updating each consumed lot."""
+        for lot in lots:
+            if quantity <= epsilon:
+                break
+            matched = min(quantity, lot.quantity)
+            lot.quantity -= matched
+            quantity -= matched
+            yield lot, matched
+
     def add_buy(self, account: str, symbol: str, quantity: float, price: float,
                 currency: str, trade_date: date, commission: float = 0.0):
         """Add a purchase lot."""
@@ -128,9 +139,7 @@ class PositionTracker:
 
         sell_comm_per_share = abs(commission) / remaining if remaining != 0 else 0
 
-        while remaining > 0.001 and lots:
-            lot = lots[0]
-            matched = min(remaining, lot.quantity)
+        for lot, matched in self.consume_fifo(lots, remaining, 0.001):
 
             holding_days = (sell_date - lot.date).days
             tax_exempt = holding_days > 3 * 365  # > 3 years
@@ -155,11 +164,10 @@ class PositionTracker:
                 account=account,
             ))
 
-            lot.quantity -= matched
             remaining -= matched
 
-            if lot.quantity < 0.001:
-                lots.pop(0)
+        # Removing lots during consume_fifo would skip the next lot.
+        lots[:] = [lot for lot in lots if lot.quantity > 0.001]
 
         if remaining > 0.001:
             print(f"  ⚠ MISSING BUY: {symbol} {remaining:.0f} shares sold {sell_date} "

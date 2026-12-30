@@ -21,6 +21,12 @@ class Trade:
     realized_pl: float
     code: str  # O=Open, C=Close, Ep=Expired, P=Partial
     execution_time: time | None = None
+    account: str = ""
+    trade_id: str = ""
+    multiplier: float | None = None
+    linked_id: str = ""
+    instrument_id: str = ""
+    commission_currency: str = ""
 
     def match_key(self):
         return (self.asset_category, self.currency, self.symbol, self.date,
@@ -56,6 +62,7 @@ class Transfer:
     direction: str  # "In" or "Out"
     from_account: str
     quantity: float
+    account: str = ""
 
 
 @dataclass
@@ -67,6 +74,7 @@ class CorporateAction:
     description: str
     quantity: float  # shares added (positive) or removed (negative)
     action_type: str  # "split", "spinoff", "merger", "other"
+    account: str = ""
     split_ratio: tuple[int, int] | None = None  # (new, old) e.g., (20, 1) for 20:1
 
 
@@ -81,6 +89,9 @@ class IBStatement:
     transfers: list[Transfer] = field(default_factory=list)
     corporate_actions: list[CorporateAction] = field(default_factory=list)
     period_end: date | None = None
+    period_start: date | None = None
+    marks: list[dict] = field(default_factory=list)
+    snapshots: list[dict] = field(default_factory=list)
 
     def merge(self, other: "IBStatement") -> None:
         """Merge another statement into this one, skipping duplicate entries."""
@@ -204,11 +215,11 @@ def _classify_corporate_action(desc: str) -> str:
     return "other"
 
 
-def parse_ib_csv(filepath: str) -> IBStatement:
+def parse_ib_csv(filepath: str, *, portfolio: bool = False) -> IBStatement:
     """Parse an Interactive Brokers activity statement CSV file."""
     stmt = IBStatement()
 
-    with open(filepath, "r", encoding="utf-8") as f:
+    with open(filepath, "r", encoding="utf-8-sig") as f:
         content = f.read()
 
     reader = csv.reader(io.StringIO(content))
@@ -221,6 +232,9 @@ def parse_ib_csv(filepath: str) -> IBStatement:
     whtax_has_account_col = False
     corp_actions_has_account_col = False
 
+    headers = {}
+    instrument_details = {}
+
     for row in reader:
         if len(row) < 3:
             continue
@@ -232,6 +246,8 @@ def parse_ib_csv(filepath: str) -> IBStatement:
             end = row[3].split(" - ")[-1].strip()
             try:
                 stmt.period_end = datetime.strptime(end, "%B %d, %Y").date()
+                start = row[3].split(" - ")[0].strip()
+                stmt.period_start = datetime.strptime(start, "%B %d, %Y").date()
             except ValueError:
                 pass  # Unknown statement format, use the report's year-end fallback.
 
@@ -249,6 +265,7 @@ def parse_ib_csv(filepath: str) -> IBStatement:
 
         # Section headers - detect column layout
         elif row_type == "Header":
+            headers[section] = row
             if section == "Trades":
                 trades_has_account_col = "Account" in row
             elif section == "Transfers":
@@ -259,6 +276,32 @@ def parse_ib_csv(filepath: str) -> IBStatement:
                 whtax_has_account_col = "Account" in row
             elif section == "Corporate Actions":
                 corp_actions_has_account_col = "Account" in row
+
+        elif portfolio and section == "Financial Instrument Information" and row_type == "Data":
+            values = dict(zip(headers.get(section, []), row))
+            category = values.get("Asset Category")
+            symbol = values.get("Symbol")
+            security_id = values.get("Security ID", "")
+            isin = security_id if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{10}", security_id) else ""
+            conid = values.get("Conid", "")
+            multiplier = _safe_float(values.get("Multiplier") or "")
+            if category and symbol:
+                instrument_details[category, symbol] = (isin or conid, multiplier)
+
+        elif portfolio and section == "Open Positions" and row_type == "Data":
+            values = dict(zip(headers.get(section, []), row))
+            if row[2] == "Summary":
+                categories = {"Stocks": "Stocks", "Equity and Index Options": "Options"}
+                asset_class = categories.get(values.get("Asset Category"))
+                if asset_class and values.get("Symbol"):
+                    position = dict(asset_class=asset_class, symbol=values["Symbol"],
+                                    currency=values["Currency"], account=values.get("Account", ""),
+                                    instrument=values.get("ISIN") or values.get("Conid") or "")
+                    if values.get("Quantity") not in ("", None, "--"):
+                        stmt.snapshots.append(dict(position, quantity=_safe_float(values["Quantity"]),
+                                                   multiplier=_safe_float(values.get("Mult") or "1")))
+                    if values.get("Close Price") not in ("", None, "--"):
+                        stmt.marks.append(dict(position, price=_safe_float(values["Close Price"])))
 
         # Trades data
         elif section == "Trades" and row_type == "Data" and len(row) > 3:
@@ -284,6 +327,11 @@ def parse_ib_csv(filepath: str) -> IBStatement:
             realized_pl = _safe_float(row[13 + offset]) if len(row) > 13 + offset else 0.0
             code = row[15 + offset].strip() if len(row) > 15 + offset else ""
 
+            values = dict(zip(headers.get(section, []), row))
+            if portfolio:
+                for value in (row[7 + offset], row[8 + offset], row[10 + offset], row[11 + offset]):
+                    if value.strip() not in ("", "--"):
+                        float(value.replace(",", ""))
             stmt.trades.append(Trade(
                 asset_category=asset_category,
                 currency=currency,
@@ -296,6 +344,14 @@ def parse_ib_csv(filepath: str) -> IBStatement:
                 realized_pl=realized_pl,
                 code=code,
                 execution_time=time.fromisoformat(clock) if clock else None,
+                account=values.get("Account", ""),
+                trade_id=(values.get("Trade ID") or values.get("Transaction ID") or ""),
+                linked_id=values.get("Related Trade ID", ""),
+                multiplier=_safe_float(values.get("Mult") or values.get("Multiplier") or "") or None,
+                instrument_id=values.get("ISIN") or values.get("Conid") or "",
+                commission_currency=(headers[section][11 + offset].removeprefix("Comm in ")
+                                     if len(headers.get(section, [])) > 11 + offset
+                                     and headers[section][11 + offset].startswith("Comm in ") else currency),
             ))
 
         # Dividends
@@ -345,7 +401,7 @@ def parse_ib_csv(filepath: str) -> IBStatement:
         # Transfers
         elif section == "Transfers" and row_type == "Data":
             asset_category = row[2]
-            if asset_category in ("Total", "Total in USD"):
+            if asset_category.startswith("Total"):
                 continue
             currency = row[3]
             t_offset = 1 if transfers_has_account_col else 0
@@ -362,13 +418,14 @@ def parse_ib_csv(filepath: str) -> IBStatement:
                 date=_parse_date(date_str),
                 direction=direction,
                 from_account=xfer_account,
+                account=dict(zip(headers.get(section, []), row)).get("Account", ""),
                 quantity=quantity,
             ))
 
         # Corporate Actions (splits, spinoffs, mergers)
         elif section == "Corporate Actions" and row_type == "Data":
             asset_category = row[2]
-            if asset_category in ("Total", "Total in USD"):
+            if asset_category.startswith("Total"):
                 continue
             currency = row[3]
             ca_offset = 1 if corp_actions_has_account_col else 0
@@ -381,7 +438,7 @@ def parse_ib_csv(filepath: str) -> IBStatement:
             action_type = _classify_corporate_action(description)
             split_ratio = _parse_split_ratio(description) if action_type == "split" else None
 
-            if symbol and action_type in ("split", "spinoff"):
+            if portfolio or (symbol and action_type in ("split", "spinoff")):
                 stmt.corporate_actions.append(CorporateAction(
                     asset_category=asset_category,
                     currency=currency,
@@ -390,7 +447,18 @@ def parse_ib_csv(filepath: str) -> IBStatement:
                     description=description,
                     quantity=quantity,
                     action_type=action_type,
+                    account=dict(zip(headers.get(section, []), row)).get("Account", ""),
                     split_ratio=split_ratio,
                 ))
+
+    if portfolio:
+        for trade in stmt.trades:
+            identifier, multiplier = instrument_details.get((trade.asset_category, trade.symbol), ("", 0))
+            trade.instrument_id = trade.instrument_id or identifier
+            trade.multiplier = trade.multiplier or multiplier or None
+        for position in stmt.marks + stmt.snapshots:
+            category = "Stocks" if position["asset_class"] == "Stocks" else "Equity and Index Options"
+            identifier, _ = instrument_details.get((category, position["symbol"]), ("", 0))
+            position["instrument"] = position["instrument"] or identifier
 
     return stmt

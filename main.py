@@ -1,6 +1,7 @@
 """Tax report generator - main entry point."""
 
 import argparse
+from collections import Counter
 import glob
 import io
 import os
@@ -24,23 +25,35 @@ DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "output")
 
 
-def process_ib_statement(tracker: PositionTracker, stmt, account: str):
-    """Process all events from an IB statement in chronological order."""
-    events = []
-
+def ib_events(stmt, account):
     for trade in stmt.trades:
-        events.append(("trade", trade.date, trade))
-
+        yield ("trade", trade.date, trade, account)
     for xfer in stmt.transfers:
-        if xfer.direction == "Out" and xfer.quantity < 0:
-            events.append(("transfer", xfer.date, xfer))
+        if xfer.direction == "Out" and xfer.quantity < 0 and xfer.from_account != account:
+            yield ("transfer", xfer.date, xfer, account)
+    for action in stmt.corporate_actions:
+        yield ("corporate_action", action.date, action, account)
 
-    for ca in stmt.corporate_actions:
-        events.append(("corporate_action", ca.date, ca))
 
-    events.sort(key=lambda e: e[1])
+def fio_events(stmt, account):
+    for trade in stmt.trades:
+        yield (trade.direction, trade.date, trade, account)
+    for split in stmt.splits:
+        yield ("fio_split", split.date, split, account)
 
-    for event_type, _, event in events:
+
+def process_ib_statement(tracker: PositionTracker, stmt, account: str):
+    process_events(tracker, ib_events(stmt, account))
+
+
+def process_fio_statement(tracker: PositionTracker, stmt, account: str):
+    process_events(tracker, fio_events(stmt, account))
+
+
+def process_events(tracker, events):
+    # Apply the same ordering across brokers and years, including manual history.
+    priority = {"transfer": 0, "corporate_action": 1, "split": 1, "fio_split": 1}
+    for event_type, _, event, account in sorted(events, key=lambda e: (e[1], priority.get(e[0], 2))):
         if event_type == "trade":
             trade = event
             if trade.asset_category == "Stocks":
@@ -70,32 +83,14 @@ def process_ib_statement(tracker: PositionTracker, stmt, account: str):
             ca = event
             if ca.action_type == "split":
                 tracker.process_split(account, ca.symbol, ca.quantity, ca.split_ratio)
-
-
-def process_fio_statement(tracker: PositionTracker, stmt, account: str):
-    """Process all events from a Fio statement in chronological order."""
-    events = []
-
-    for trade in stmt.trades:
-        events.append(("trade", trade.date, trade))
-
-    for split in stmt.splits:
-        events.append(("split", split.date, split))
-
-    events.sort(key=lambda e: e[1])
-
-    for event_type, _, event in events:
-        if event_type == "trade":
-            trade = event
-            if trade.direction == "buy":
-                tracker.add_buy(account, trade.symbol, trade.quantity,
-                                trade.price, trade.currency, trade.date, trade.commission)
-            elif trade.direction == "sell":
-                tracker.process_sell(account, trade.symbol, trade.quantity,
-                                     trade.price, trade.currency, trade.date, trade.commission)
+        elif event_type == "fio_split":
+            tracker.process_split(account, event.symbol, event.new_shares, event.split_ratio)
         elif event_type == "split":
-            split = event
-            tracker.process_split(account, split.symbol, split.new_shares, split.split_ratio)
+            tracker.process_split(account, event.symbol, event.quantity)
+        elif event_type in ("buy", "sell"):
+            apply_trade = tracker.add_buy if event_type == "buy" else tracker.process_sell
+            apply_trade(account, event.symbol, event.quantity, event.price,
+                        event.currency, event.date, event.commission)
 
 
 def collect_dividends_and_taxes(ib_stmts, fio_stmts, year: int):
@@ -205,6 +200,11 @@ def discover_fio_files(person_dir: str) -> list[tuple[int, str]]:
     return files
 
 
+def buy_key(account, trade):
+    return (account, trade.symbol, trade.date, trade.quantity, trade.price,
+            trade.currency, abs(trade.commission))
+
+
 def process_person(person_name: str, person_dir: str, year: int):
     """Process all accounts for a person and generate reports for the given year."""
     print("\n" + "=" * 80)
@@ -217,112 +217,53 @@ def process_person(person_name: str, person_dir: str, year: int):
     ib_accounts = discover_ib_files(person_dir)
     fio_files = discover_fio_files(person_dir)
 
-    # --- Step 0: Load manual transactions (pre-broker data) ---
-    manual_file = os.path.join(person_dir, "manual_transactions.csv")
-    manual_txns = []
-    if os.path.exists(manual_file):
-        print(f"  Loading manual transactions: manual_transactions.csv")
-        manual_txns = parse_manual_csv(manual_file)
-        for txn in manual_txns:
-            if txn.type == "buy":
-                tracker.add_buy(txn.account, txn.symbol, txn.quantity,
-                                txn.price, txn.currency, txn.date, txn.commission)
-
-    # --- Step 1: Load historical data (years before target) to build position lots ---
-
-    for account_id, year_files in sorted(ib_accounts.items()):
-        for file_year, filepaths in year_files:
-            if file_year < year:
-                names = ", ".join(os.path.basename(f) for f in filepaths)
-                print(f"  Loading historical: {names}")
-                stmt = load_ib_statement(filepaths, file_year)
-                process_ib_statement(tracker, stmt, account_id)
-
-    for file_year, filepath in fio_files:
-        if file_year < year:
-            print(f"  Loading historical: {os.path.basename(filepath)}")
-            stmt = parse_fio_csv(filepath)
-            process_fio_statement(tracker, stmt, "Fio")
-
-    # --- Step 2: Process target year data ---
-    # Merge all IB events across accounts and process chronologically
-    # to ensure transfers arrive before sells in other accounts.
-
+    events = []
     statement_ends = {}
     target_ib_stmts = []
-    all_ib_events = []
-    for account_id, year_files in sorted(ib_accounts.items()):
+    target_fio_stmts = []
+    for account, year_files in sorted(ib_accounts.items()):
         for file_year, filepaths in year_files:
+            if file_year > year:
+                continue
+            names = ", ".join(os.path.basename(f) for f in filepaths)
+            print(f"  Loading {file_year}: {names}")
+            stmt = load_ib_statement(filepaths, file_year)
+            events.extend(ib_events(stmt, account))
             if file_year == year:
-                names = ", ".join(os.path.basename(f) for f in filepaths)
-                print(f"  Loading {year}: {names}")
-                stmt = load_ib_statement(filepaths, file_year)
                 target_ib_stmts.append(stmt)
                 if stmt.period_end:
-                    statement_ends[account_id] = stmt.period_end
+                    statement_ends[account] = stmt.period_end
 
-                for trade in stmt.trades:
-                    all_ib_events.append(("trade", trade.date, trade, account_id))
-                for xfer in stmt.transfers:
-                    if xfer.direction == "Out" and xfer.quantity < 0:
-                        all_ib_events.append(("transfer", xfer.date, xfer, account_id))
-                for ca in stmt.corporate_actions:
-                    all_ib_events.append(("corporate_action", ca.date, ca, account_id))
-
-    # Add manual splits and sells into the event stream
-    for txn in manual_txns:
-        if txn.type == "split":
-            all_ib_events.append(("manual_split", txn.date, txn, txn.account))
-        elif txn.type == "sell":
-            all_ib_events.append(("manual_sell", txn.date, txn, txn.account))
-
-    # Sort with transfers before other events on the same date
-    event_priority = {"transfer": 0, "corporate_action": 1, "manual_split": 1, "trade": 2, "manual_sell": 2}
-    all_ib_events.sort(key=lambda e: (e[1], event_priority.get(e[0], 9)))
-
-    for event_type, _, event, account_id in all_ib_events:
-        if event_type == "trade":
-            trade = event
-            if trade.asset_category == "Stocks":
-                if trade.quantity > 0:
-                    tracker.add_buy(account_id, trade.symbol, trade.quantity,
-                                    trade.price, trade.currency, trade.date, trade.commission)
-                elif trade.quantity < 0:
-                    tracker.process_sell(account_id, trade.symbol, trade.quantity,
-                                         trade.price, trade.currency, trade.date, trade.commission)
-            elif trade.asset_category == "Equity and Index Options":
-                tracker.process_option_trade(
-                    account_id, trade.symbol, trade.quantity, trade.price,
-                    trade.currency, trade.date, trade.commission, trade.code,
-                    realized_pl=trade.realized_pl, proceeds=trade.proceeds)
-        elif event_type == "transfer":
-            xfer = event
-            to_account = xfer.from_account
-            if xfer.asset_category == "Stocks":
-                tracker.transfer(account_id, to_account, xfer.symbol,
-                                 abs(xfer.quantity), xfer.date)
-            elif xfer.asset_category == "Equity and Index Options":
-                tracker.transfer_options(account_id, to_account, xfer.symbol,
-                                          abs(xfer.quantity), xfer.date)
-        elif event_type == "corporate_action":
-            ca = event
-            if ca.action_type == "split":
-                tracker.process_split(account_id, ca.symbol, ca.quantity, ca.split_ratio)
-        elif event_type == "manual_split":
-            txn = event
-            tracker.process_split(txn.account, txn.symbol, txn.quantity, None)
-        elif event_type == "manual_sell":
-            txn = event
-            tracker.process_sell(txn.account, txn.symbol, -txn.quantity,
-                                 txn.price, txn.currency, txn.date, txn.commission)
-
-    target_fio_stmts = []
     for file_year, filepath in fio_files:
+        if file_year > year:
+            continue
+        print(f"  Loading {file_year}: {os.path.basename(filepath)}")
+        stmt = parse_fio_csv(filepath)
+        events.extend(e for e in fio_events(stmt, "Fio") if e[1].year <= year)
         if file_year == year:
-            print(f"  Loading {year}: {os.path.basename(filepath)}")
-            stmt = parse_fio_csv(filepath)
-            process_fio_statement(tracker, stmt, "Fio")
             target_fio_stmts.append(stmt)
+
+    manual_file = os.path.join(person_dir, "manual_transactions.csv")
+    if os.path.exists(manual_file):
+        print("  Loading manual transactions: manual_transactions.csv")
+        # A manual purchase can overlap a later import of broker history.
+        # Pair copies one-to-one so repeated orders retain their multiplicity.
+        broker_buys = Counter(
+            buy_key(account, event) for kind, _, event, account in events
+            if kind == "buy" or (kind == "trade" and event.asset_category == "Stocks"
+                                 and event.quantity > 0)
+        )
+        for txn in parse_manual_csv(manual_file):
+            if txn.date.year > year:
+                continue
+            key = buy_key(txn.account, txn)
+            if txn.type == "buy" and broker_buys[key]:
+                broker_buys[key] -= 1
+                print(f"  Skipping duplicate manual buy: {txn.symbol} {txn.quantity:g} on {txn.date}")
+                continue
+            events.append((txn.type, txn.date, txn, txn.account))
+
+    process_events(tracker, events)
 
     # --- Step 3: Collect dividends and taxes ---
     dividends, withholding_taxes = collect_dividends_and_taxes(

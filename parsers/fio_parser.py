@@ -15,6 +15,9 @@ class FioTrade:
     currency: str
     amount: float  # net amount in trade currency
     commission: float
+    execution_time: str = ""
+    trade_id: str = ""
+    instrument_id: str = ""
 
 
 @dataclass
@@ -49,6 +52,7 @@ class FioStatement:
     dividends: list[FioDividend] = field(default_factory=list)
     withholding_taxes: list[FioWithholdingTax] = field(default_factory=list)
     splits: list[FioSplit] = field(default_factory=list)
+    warnings: list[tuple[date, str, str]] = field(default_factory=list)
 
 
 def _parse_fio_number(val: str) -> float:
@@ -99,7 +103,7 @@ def _try_encodings(filepath: str) -> str:
         return f.read()
 
 
-def parse_fio_csv(filepath: str) -> FioStatement:
+def parse_fio_csv(filepath: str, *, portfolio: bool = False) -> FioStatement:
     """Parse a Fio e-Broker CSV statement file."""
     stmt = FioStatement()
     content = _try_encodings(filepath)
@@ -113,7 +117,11 @@ def parse_fio_csv(filepath: str) -> FioStatement:
             break
 
     if header_idx is None:
+        if portfolio:
+            raise ValueError("Missing Fio trade history header")
         return stmt
+
+    headers = [field.strip().strip('"') for field in lines[header_idx].split(";")]
 
     # Process data lines after header
     for line in lines[header_idx + 1:]:
@@ -129,6 +137,8 @@ def parse_fio_csv(filepath: str) -> FioStatement:
 
         parts = line.split(";")
         if len(parts) < 13:
+            if portfolio:
+                raise ValueError("Incomplete Fio trade history row")
             continue
 
         date_str = parts[0].strip()
@@ -151,12 +161,19 @@ def parse_fio_csv(filepath: str) -> FioStatement:
         try:
             trade_date = _parse_fio_date(date_str)
         except ValueError:
+            if portfolio:
+                raise
             continue
 
         # Determine if this is a trade, dividend, or withholding tax
         # Fio uses Czech: Nákup=Buy, Prodej=Sell, Dividenda, Daň z divid.
         is_dividend = "Dividenda" in text or "dividenda" in text
         is_tax = "divid. zaplacen" in text or "Da" in text and "divid" in text
+
+        if portfolio and any(word in text.lower() for word in
+                             ("ticker change", "merger", "spinoff", "spin-off", "fúze")):
+            stmt.warnings.append((trade_date, symbol, text))
+            continue
 
         if is_tax and symbol:
             country = _extract_country_from_fio_text(text)
@@ -253,6 +270,9 @@ def parse_fio_csv(filepath: str) -> FioStatement:
                 currency=currency,
                 amount=amount,
                 commission=fee,
+                execution_time=date_str.partition(" ")[2].strip(),
+                trade_id=dict(zip(headers, parts)).get("ID obchodu", "").strip(),
+                instrument_id=dict(zip(headers, parts)).get("ISIN", "").strip(),
             ))
 
     return stmt

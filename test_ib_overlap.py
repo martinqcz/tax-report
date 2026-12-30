@@ -66,3 +66,52 @@ class StatementOverlapTest(unittest.TestCase):
             2026, {"U123": stmt.period_end, "U456": date(2026, 12, 31)})
         self.assertEqual([(p.account, p.symbol, p.quantity) for p in positions],
                          [("U123", "NU 31DEC26 13 C", -2)])
+
+    def test_transfer_and_fifo_are_independent_of_report_year(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        import main
+        from position_tracker import PositionTracker
+
+        (self.root / "manual_transactions.csv").write_text(
+            "account,symbol,date,quantity,price,commission,currency,type\n"
+            "U999,ABC,2019-01-01,7,10,1,USD,buy\n"
+            "U999,ABC,2022-01-01,13,20,1,USD,buy\n"
+        )
+        (self.root / "U999_2022_2022.csv").write_text(
+            "Trades,Data,Order,Stocks,USD,ABC,2022-01-01,13,20,20,-260,-1,261,0,0,O\n"
+        )
+        (self.root / "U999_2025_2025.csv").write_text(
+            "Transfers,Data,Stocks,USD,ABC,2025-06-20,Internal,Out,--,U123,-20\n"
+        )
+        (self.root / "U123_2025_2025.csv").write_text(
+            "Trades,Data,Order,Stocks,USD,ABC,2025-12-09,-20,30,30,600,-1,0,0,0,C\n"
+        )
+        for year in (2025, 2026):
+            tracker = PositionTracker()
+            with (self.subTest(year=year), redirect_stdout(io.StringIO()) as output,
+                  patch.object(main, "PositionTracker", return_value=tracker),
+                  patch.object(main, "OUTPUT_DIR", str(self.root)),
+                  patch.object(main, "generate_stock_sales_report"),
+                  patch.object(main, "generate_options_report"),
+                  patch.object(main, "generate_dividend_report")):
+                main.process_person("Test", str(self.root), year)
+                self.assertNotIn("MISSING BUY", output.getvalue())
+                self.assertEqual([(s.buy_date.year, s.sell_quantity) for s in tracker.sales],
+                                 [(2019, 7), (2022, 13)])
+                self.assertFalse(tracker.lots["U999", "ABC"])
+
+    def test_split_and_partial_sales_preserve_remaining_lots(self):
+        from datetime import date
+        from position_tracker import PositionTracker
+
+        tracker = PositionTracker()
+        for year in (2015, 2016):
+            tracker.add_buy("Fio", "ABC", 10, 100, "USD", date(year, 1, 1))
+        tracker.process_split("Fio", "ABC", 60)
+        for day, quantity in enumerate((20, 30), 1):
+            tracker.process_sell("Fio", "ABC", quantity, 50, "USD", date(2026, 1, day))
+        self.assertEqual([(s.buy_date.year, s.sell_quantity) for s in tracker.sales],
+                         [(2015, 20), (2015, 20), (2016, 10)])
+        self.assertEqual(tracker.lots["Fio", "ABC"][0].quantity, 30)

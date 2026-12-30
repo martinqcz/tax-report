@@ -67,6 +67,14 @@ def get_rate(currency: str, d: date) -> float:
             return _yearly_rates[currency]
         raise ValueError(f"No yearly CNB rate available for {currency}")
 
+    return get_daily_rate(currency, d)
+
+
+def get_daily_rate(currency: str, d: date) -> float:
+    """Get the daily fixing independently of the CLI's annual mode."""
+    if currency == "CZK":
+        return 1.0
+
     _ensure_cache_dir()
 
     # Try up to 7 days back for weekends/holidays
